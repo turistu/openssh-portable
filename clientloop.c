@@ -1,4 +1,4 @@
-/* $OpenBSD: clientloop.c,v 1.432 2026/11/27 19:55:40 djm Exp $ */
+/* $OpenBSD: clientloop.c,v 1.435 2026/11/28 02:23:05 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -830,7 +830,7 @@ client_process_net_input(struct ssh *ssh)
 	 * session's output, so don't report it if the connection was lost
 	 * before the session completed.
 	 */
-	if (!session_closed || !channel_output_closed(ssh, session_ident))
+	if (!session_closed && !channel_output_closed(ssh, session_ident))
 		exit_status = -1;
 }
 
@@ -1350,6 +1350,7 @@ process_escapes(struct ssh *ssh, Channel *c,
 				/* fake EOF on stdin */
 				if ((r = sshbuf_put_u8(bin, 4)) != 0)
 					fatal_fr(r, "sshbuf_put_u8");
+				ssh_proxy_command_forget();
 				return -1;
 			case '?':
 				print_escape_help(berr, efc->escape_char,
@@ -1886,6 +1887,10 @@ client_request_agent(struct ssh *ssh, const char *request_type, int rchan)
 	if (r != 0) {
 		if (r != SSH_ERR_AGENT_NOT_PRESENT)
 			debug_fr(r, "ssh_get_authentication_socket");
+		return NULL;
+	}
+	if ((sock = channel_fwd_fd(sock)) == -1) {
+		error("Agent forwarding socket: %s", strerror(errno));
 		return NULL;
 	}
 	if ((r = ssh_agent_bind_hostkey(sock, ssh->kex->initial_hostkey,
