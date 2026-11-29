@@ -1,4 +1,4 @@
-/* $OpenBSD: channels.c,v 1.491 2026/11/28 07:08:20 djm Exp $ */
+/* $OpenBSD: channels.c,v 1.494 2026/11/29 09:52:34 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -632,8 +632,8 @@ channel_new(struct ssh *ssh, char *ctype, int type, int rfd, int wfd, int efd,
 	c->ctl_chan = -1;
 	c->delayed = 1;		/* prevent call to channel_post handler */
 	c->inactive_deadline = lookup_timeout(ssh, c->ctype);
-	/* channels created already open need a last used time for timeouts */
-	if (type == SSH_CHANNEL_OPEN)
+	/* channels created open/opening need a last used time for timeouts */
+	if (type == SSH_CHANNEL_OPEN || type == SSH_CHANNEL_OPENING)
 		channel_set_used_time(ssh, c);
 	TAILQ_INIT(&c->status_confirms);
 	channel_classify(ssh, c);
@@ -1093,6 +1093,15 @@ channel_still_open(struct ssh *ssh)
 		case SSH_CHANNEL_LARVAL:
 			continue;
 		case SSH_CHANNEL_OPENING:
+			/*
+			 * An open that the peer has left unanswered for
+			 * longer than the channel's inactivity timeout no
+			 * longer counts as an open channel.
+			 */
+			if (channel_get_expiry(ssh, c) != 0 &&
+			    monotime_double() >= channel_get_expiry(ssh, c))
+				continue;
+			return 1;
 		case SSH_CHANNEL_OPEN:
 		case SSH_CHANNEL_RDYNAMIC_FINISH:
 		case SSH_CHANNEL_X11_OPEN:
@@ -1656,6 +1665,15 @@ channel_pre_x11_open(struct ssh *ssh, Channel *c)
 		debug2("X11 rejected %d i%d/o%d",
 		    c->self, c->istate, c->ostate);
 		channel_force_close(ssh, c, 0);
+	} else if (c->ostate == CHAN_OUTPUT_WAIT_DRAIN) {
+		/*
+		 * EOF or close received before the initial packet was
+		 * complete. No more data will be accepted to complete it
+		 * and nothing else will drain the output buffer.
+		 */
+		debug2("channel %d: X11 connection closed before initial "
+		    "packet was complete", c->self);
+		channel_force_close(ssh, c, 0);
 	}
 }
 
@@ -2030,8 +2048,8 @@ channel_before_prepare_io_rdynamic(struct ssh *ssh, Channel *c)
 	have = sshbuf_len(c->output);
 	debug2("channel %d: pre_rdynamic: have %d", c->self, have);
 	/* sshbuf_dump(c->output, stderr); */
-	/* EOF received */
-	if (c->flags & CHAN_EOF_RCVD) {
+	/* EOF or close received */
+	if ((c->flags & (CHAN_EOF_RCVD|CHAN_CLOSE_RCVD)) != 0) {
 		if ((r = sshbuf_consume(c->output, have)) != 0)
 			fatal_fr(r, "channel %d: consume", c->self);
 		rdynamic_close(ssh, c);
@@ -2255,7 +2273,7 @@ channel_post_port_listener(struct ssh *ssh, Channel *c)
 		rtype = "direct-streamlocal@openssh.com";
 	} else if (c->host_port == 0) {
 		nextstate = SSH_CHANNEL_DYNAMIC;
-		rtype = "dynamic-tcpip";
+		rtype = "direct-tcpip";
 	} else {
 		nextstate = SSH_CHANNEL_OPENING;
 		rtype = "direct-tcpip";
@@ -2482,7 +2500,7 @@ channel_handle_rfd(struct ssh *ssh, Channel *c)
 
 	force = c->isatty && c->detach_close && c->istate != CHAN_INPUT_CLOSED;
 
-	if (!force && (c->io_ready & SSH_CHAN_IO_RFD) == 0)
+	if (c->rfd == -1 || (!force && (c->io_ready & SSH_CHAN_IO_RFD) == 0))
 		return 1;
 	if ((avail = sshbuf_avail(c->input)) == 0)
 		return 1; /* Shouldn't happen */
@@ -3014,6 +3032,16 @@ channel_handler(struct ssh *ssh, int table, struct timespec *timeout)
 				c->delayed = 0;
 			else
 				continue;
+		}
+		/*
+		 * The timeout of an unanswered open must interrupt poll() too.
+		 * The channel remains after it has expired, so a deadline that
+		 * has passed must not be set again.
+		 */
+		if (timeout != NULL && c->type == SSH_CHANNEL_OPENING &&
+		    channel_get_expiry(ssh, c) > now) {
+			ptimeout_deadline_monotime_double(timeout,
+			    channel_get_expiry(ssh, c));
 		}
 		if (ftab[c->type] != NULL) {
 			if (table == CHAN_PRE && c->type == SSH_CHANNEL_OPEN &&

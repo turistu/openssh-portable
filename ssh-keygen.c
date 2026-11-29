@@ -1,4 +1,4 @@
-/* $OpenBSD: ssh-keygen.c,v 1.507 2026/11/28 02:27:01 djm Exp $ */
+/* $OpenBSD: ssh-keygen.c,v 1.512 2026/11/29 09:21:40 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1994 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -713,6 +713,8 @@ do_convert_from_pkcs8(struct sshkey **k, int *private)
 			fatal("sshkey_new failed");
 		if (((*k)->ecdsa_nid = sshkey_ecdsa_fixup_group(pubkey)) == -1)
 			fatal("sshkey_ecdsa_fixup_group failed");
+		if (sshkey_curve_nid_to_name((*k)->ecdsa_nid) == NULL)
+			fatal_f("unsupported EC curve");
 		(*k)->type = KEY_ECDSA;
 		(*k)->pkey = pubkey;
 		pubkey = NULL;
@@ -978,18 +980,15 @@ do_fingerprint(struct passwd *pw)
 
 		/*
 		 * Try private keys first. Assume a key is private if
-		 * the first line is a "-----BEGIN ... PRIVATE KEY-----"
-		 * header and we're not reading from stdin (XXX support
-		 * private keys on stdin). Keep going afterwards: ssh(1)
-		 * and sshd(8) would use any public keys that follow, so
-		 * they must be listed too.
+		 * "SSH PRIVATE KEY" appears on the first line and we're
+		 * not reading from stdin (XXX support private keys on stdin).
 		 */
 		if (lnum == 1 && strcmp(identity_file, "-") != 0 &&
-		    strncmp(line, "-----BEGIN ", 11) == 0 &&
-		    strstr(line, "PRIVATE KEY") != NULL) {
+		    strstr(cp, "PRIVATE KEY") != NULL) {
+			free(line);
+			fclose(f);
 			fingerprint_private(path);
-			invalid = 0;
-			continue;
+			exit(0);
 		}
 
 		/*
@@ -2537,6 +2536,11 @@ do_gen_krl(struct passwd *pw, int updating, const char *ca_key_path,
 			tmp = tilde_expand_filename(ca_key_path, pw->pw_uid);
 			if ((r = sshkey_load_public(tmp, &ca, NULL)) != 0)
 				fatal_r(r, "Cannot load CA public key %s", tmp);
+			/* Certificates are only ever signed by plain keys */
+			if (sshkey_is_cert(ca)) {
+				fatal("%s is a certificate and cannot be "
+				    "used as a CA key", tmp);
+			}
 			free(tmp);
 		}
 	}
@@ -3306,6 +3310,7 @@ do_download_sk(const char *skprovider, const char *device)
 	char *fp, *pin = NULL, *pass = NULL, *path, *pubpath;
 	const char *ext;
 	struct sshkey *key;
+	struct stat st;
 
 	if (skprovider == NULL)
 		fatal("Cannot download keys without provider");
@@ -3345,9 +3350,17 @@ do_download_sk(const char *skprovider, const char *device)
 		    key->type == KEY_ECDSA_SK ? "ecdsa_sk" : "ed25519_sk",
 		    *ext == '\0' ? "" : "_", ext);
 
-		/* If the file already exists, ask the user to confirm. */
-		if (!confirm_overwrite(path)) {
+		xasprintf(&pubpath, "%s.pub", path);
+
+		/*
+		 * If either file already exists, ask the user to confirm.
+		 * The name is chosen by the token, so the public key file
+		 * may exist without the private one (e.g. a certificate).
+		 */
+		if (!confirm_overwrite(stat(path, &st) == 0 ?
+		    path : pubpath)) {
 			free(path);
+			free(pubpath);
 			break;
 		}
 
@@ -3359,6 +3372,7 @@ do_download_sk(const char *skprovider, const char *device)
 		    openssh_format_cipher, rounds)) != 0) {
 			error_r(r, "Saving key \"%s\" failed", path);
 			free(path);
+			free(pubpath);
 			break;
 		}
 		if (!quiet) {
@@ -3369,7 +3383,6 @@ do_download_sk(const char *skprovider, const char *device)
 		}
 
 		/* Save public key too */
-		xasprintf(&pubpath, "%s.pub", path);
 		free(path);
 		if ((r = sshkey_save_public(key, pubpath,
 		    key->sk_application)) != 0) {
@@ -3847,6 +3860,10 @@ main(int argc, char **argv)
 	}
 	if (print_fingerprint && (delete_host || hash_hosts)) {
 		error("Cannot use -l with -H or -R.");
+		usage();
+	}
+	if (delete_host && (find_host || hash_hosts)) {
+		error("Cannot use -R with -F or -H.");
 		usage();
 	}
 	if (gen_krl) {
