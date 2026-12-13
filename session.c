@@ -1,4 +1,4 @@
-/* $OpenBSD: session.c,v 1.357 2026/11/27 19:21:51 djm Exp $ */
+/* $OpenBSD: session.c,v 1.358 2026/12/12 11:34:59 djm Exp $ */
 /*
  * Copyright (c) 1995 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
  *                    All rights reserved
@@ -1424,13 +1424,6 @@ do_pwchange(Session *s)
 static void
 child_close_fds(struct ssh *ssh)
 {
-	extern int auth_sock;
-
-	if (auth_sock != -1) {
-		close(auth_sock);
-		auth_sock = -1;
-	}
-
 	if (ssh_packet_get_connection_in(ssh) ==
 	    ssh_packet_get_connection_out(ssh))
 		close(ssh_packet_get_connection_in(ssh));
@@ -2662,9 +2655,6 @@ do_cleanup(struct ssh *ssh, Authctxt *authctxt)
 	}
 #endif
 
-	if (!authctxt->authenticated)
-		return;
-
 #ifdef KRB5
 	/*
 	 * Remove the ticket cache written by Kerberos password
@@ -2673,8 +2663,11 @@ do_cleanup(struct ssh *ssh, Authctxt *authctxt)
 	 */
 	if (authctxt->krb5_ctx && (options.kerberos_ticket_cleanup ||
 	    !authctxt->authenticated))
- 		krb5_cleanup_proc(authctxt);
+		krb5_cleanup_proc(authctxt);
 #endif
+
+	if (!authctxt->authenticated)
+		return;
 
 #ifdef GSSAPI
 	if (options.gss_cleanup_creds)
