@@ -916,11 +916,6 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 		goto out;
 	}
 
-#ifdef USE_PAM
-	if (options.use_pam)
-		start_pam(ssh);
-#endif
-
 	allowed = 1;
 	authctxt->pw = pwent;
 	authctxt->valid = 1;
@@ -982,8 +977,10 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 	monitor_permit(mon_dispatch, MONITOR_REQ_AUTH2_READ_BANNER, 1);
 
 #ifdef USE_PAM
-	if (options.use_pam)
+	if (options.use_pam) {
+		start_pam(ssh);
 		monitor_permit(mon_dispatch, MONITOR_REQ_PAM_INIT_CTX, 1);
+	}
 #endif
 
 	return (0);

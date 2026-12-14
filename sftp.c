@@ -1,4 +1,4 @@
-/* $OpenBSD: sftp.c,v 1.272 2026/12/12 12:24:09 djm Exp $ */
+/* $OpenBSD: sftp.c,v 1.275 2026/12/14 02:16:43 djm Exp $ */
 /*
  * Copyright (c) 2001-2004 Damien Miller <djm@openbsd.org>
  *
@@ -2642,7 +2642,7 @@ int
 main(int argc, char **argv)
 {
 	int r, in, out, ch, err, tmp, port = -1, noisy = 0;
-	char *host = NULL, *user, *cp, **cpp, *file2 = NULL;
+	char *host = NULL, *user, **cpp, *file2 = NULL;
 	int debug_level = 0;
 	char *file1 = NULL, *sftp_server = NULL;
 	char *ssh_program = _PATH_SSH_PROGRAM, *sftp_direct = NULL;
@@ -2719,9 +2719,16 @@ main(int argc, char **argv)
 			global_aflag = 1;
 			break;
 		case 'B':
-			copy_buffer_len = strtol(optarg, &cp, 10);
-			if (copy_buffer_len == 0 || *cp != '\0')
-				fatal("Invalid buffer size \"%s\"", optarg);
+			/*
+			 * The transfer buffer is used to build SSH2_FXP_WRITE
+			 * requests, so leave room for the message header.
+			 */
+			llv = strtonum(optarg, 1, SFTP_MAX_MSG_LENGTH - 1024,
+			    &errstr);
+			if (errstr != NULL)
+				fatal("Invalid buffer size \"%s\": %s", optarg,
+				    errstr);
+			copy_buffer_len = (size_t)llv;
 			break;
 		case 'b':
 			if (batchmode)
@@ -2758,10 +2765,11 @@ main(int argc, char **argv)
 			global_rflag = 1;
 			break;
 		case 'R':
-			num_requests = strtol(optarg, &cp, 10);
-			if (num_requests == 0 || *cp != '\0')
-				fatal("Invalid number of requests \"%s\"",
-				    optarg);
+			llv = strtonum(optarg, 1, 256 * 1024, &errstr);
+			if (errstr != NULL)
+				fatal("Invalid number of requests \"%s\": %s",
+				    optarg, errstr);
+			num_requests = (size_t)llv;
 			break;
 		case 's':
 			sftp_server = optarg;
