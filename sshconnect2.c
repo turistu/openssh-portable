@@ -1,4 +1,4 @@
-/* $OpenBSD: sshconnect2.c,v 1.397 2026/12/14 02:24:12 djm Exp $ */
+/* $OpenBSD: sshconnect2.c,v 1.401 2026/12/14 08:08:15 djm Exp $ */
 /*
  * Copyright (c) 2000 Markus Friedl.  All rights reserved.
  * Copyright (c) 2008 Damien Miller.  All rights reserved.
@@ -624,13 +624,14 @@ input_userauth_failure(int type, uint32_t seq, struct ssh *ssh)
 	Authctxt *authctxt = ssh->authctxt;
 	char *authlist = NULL;
 	u_char partial;
+	int r = SSH_ERR_INTERNAL_ERROR;
 
 	if (authctxt == NULL)
-		fatal("input_userauth_failure: no authentication context");
+		fatal_f("no authentication context");
 
-	if (sshpkt_get_cstring(ssh, &authlist, NULL) != 0 ||
-	    sshpkt_get_u8(ssh, &partial) != 0 ||
-	    sshpkt_get_end(ssh) != 0)
+	if ((r = sshpkt_get_cstring(ssh, &authlist, NULL)) != 0 ||
+	    (r = sshpkt_get_u8(ssh, &partial)) != 0 ||
+	    (r = sshpkt_get_end(ssh)) != 0)
 		goto out;
 
 	if (partial != 0) {
@@ -643,9 +644,10 @@ input_userauth_failure(int type, uint32_t seq, struct ssh *ssh)
 
 	userauth(ssh, authlist);
 	authlist = NULL;
+	r = 0;
  out:
 	free(authlist);
-	return 0;
+	return r;
 }
 
 /*
@@ -763,15 +765,27 @@ userauth_gssapi(struct ssh *ssh)
 {
 	Authctxt *authctxt = (Authctxt *)ssh->authctxt;
 	Gssctxt *gssctxt = NULL;
-	OM_uint32 min;
+	OM_uint32 maj, min;
 	int r, ok = 0;
 	gss_OID mech = NULL;
 
 	/* Try one GSSAPI method at a time, rather than sending them all at
 	 * once. */
 
+	if (authctxt->gss_supported_mechs == NULL) {
+		maj = gss_indicate_mechs(&min, &authctxt->gss_supported_mechs);
+		if (GSS_ERROR(maj)) {
+			debug_f("gss_indicate_mechs failed");
+			if (authctxt->gss_supported_mechs != NULL) {
+				gss_release_oid_set(&min,
+				    &authctxt->gss_supported_mechs);
+				authctxt->gss_supported_mechs = NULL;
+			}
+			return 0;
+		}
+	}
 	if (authctxt->gss_supported_mechs == NULL)
-		gss_indicate_mechs(&min, &authctxt->gss_supported_mechs);
+		return 0;
 
 	/* Check to see whether the mechanism is usable before we offer it */
 	while (authctxt->mech_tried < authctxt->gss_supported_mechs->count &&
@@ -1825,6 +1839,7 @@ pubkey_prepare(struct ssh *ssh, Authctxt *authctxt)
 			    options.identity_files[i]);
 			continue;
 		}
+		options.certificates[i] = NULL;
 		id = xcalloc(1, sizeof(*id));
 		id->agent_fd = -1;
 		id->key = key;
@@ -1905,6 +1920,8 @@ pubkey_prepare(struct ssh *ssh, Authctxt *authctxt)
 		/* If IdentitiesOnly set and key not found then don't use it */
 		if (!found && options.identities_only) {
 			TAILQ_REMOVE(&files, id, next);
+			sshkey_free(id->key);
+			free(id->filename);
 			freezero(id, sizeof(*id));
 		}
 	}
@@ -2185,10 +2202,16 @@ ssh_keysign(struct ssh *ssh, struct sshkey *key, u_char **sigp, size_t *lenp,
 	}
 	if (pipe(from) == -1) {
 		error_f("pipe: %s", strerror(errno));
+		close(to[0]);
+		close(to[1]);
 		return -1;
 	}
 	if ((pid = fork()) == -1) {
 		error_f("fork: %s", strerror(errno));
+		close(to[0]);
+		close(to[1]);
+		close(from[0]);
+		close(from[1]);
 		return -1;
 	}
 	osigchld = ssh_signal(SIGCHLD, SIG_DFL);
