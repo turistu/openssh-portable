@@ -1,4 +1,4 @@
-/* $OpenBSD: monitor.c,v 1.279 2026/12/17 03:28:46 djm Exp $ */
+/* $OpenBSD: monitor.c,v 1.284 2026/12/18 07:26:05 djm Exp $ */
 /*
  * Copyright 2002 Niels Provos <provos@citi.umich.edu>
  * Copyright 2002 Markus Friedl <markus@openbsd.org>
@@ -74,6 +74,7 @@
 #include "canohost.h"
 #include "log.h"
 #include "misc.h"
+#include "uidswap.h"
 #include "servconf.h"
 #include "monitor.h"
 #ifdef GSSAPI
@@ -156,8 +157,9 @@ static char *auth_submethod = NULL;
 static u_int session_id2_len = 0;
 static u_char *session_id2 = NULL;
 static pid_t monitor_child_pid;
-static int auth_attempted = 0;
-static int invalid_user = 0;
+/* Read by sshd-session's LoginGraceTime signal handler */
+static volatile sig_atomic_t auth_attempted = 0;
+static volatile sig_atomic_t invalid_user = 0;
 static int compat_set = 0;
 
 struct mon_table {
@@ -641,7 +643,6 @@ mm_answer_state(struct ssh *ssh, int sock, struct sshbuf *unused)
 	debug_f("config len %zu", sshbuf_len(cfg));
 
 	if ((m = sshbuf_new()) == NULL ||
-	    (config = sshbuf_new()) == NULL ||
 	    (opts = sshbuf_new()) == NULL ||
 	    (confdata = sshbuf_new()) == NULL)
 		fatal_f("sshbuf_new failed");
@@ -899,10 +900,8 @@ void
 mm_encode_server_options(struct sshbuf *m)
 {
 	int r;
-	struct sshbuf *config;
+	struct sshbuf *config = NULL;
 
-	if ((config = sshbuf_new()) == NULL)
-		fatal_f("sshbuf_new failed");
 	if ((r = serialise_server_options(&options, &config)) != 0)
 		fatal_fr(r, "serialise_server_options");
 	if ((r = sshbuf_put_stringb(m, config)) != 0)
@@ -1002,7 +1001,9 @@ mm_answer_pwnamallow(struct ssh *ssh, int sock, struct sshbuf *m)
 
 	/* Allow service/style information on the auth context */
 	monitor_permit(mon_dispatch, MONITOR_REQ_AUTHSERV, 1);
-	monitor_permit(mon_dispatch, MONITOR_REQ_AUTH2_READ_BANNER, 1);
+	/* The banner may only be asked for when a Banner file is configured */
+	if (options.banner != NULL)
+		monitor_permit(mon_dispatch, MONITOR_REQ_AUTH2_READ_BANNER, 1);
 
 #ifdef USE_PAM
 	if (options.use_pam) {
@@ -1190,6 +1191,7 @@ int
 mm_answer_bsdauthrespond(struct ssh *ssh, int sock, struct sshbuf *m)
 {
 	char *response;
+	size_t resplen;
 	int r, authok;
 
 	if (!options.kbd_interactive_authentication)
@@ -1197,13 +1199,13 @@ mm_answer_bsdauthrespond(struct ssh *ssh, int sock, struct sshbuf *m)
 	if (authctxt->as == NULL)
 		fatal_f("no bsd auth session");
 
-	if ((r = sshbuf_get_cstring(m, &response, NULL)) != 0)
+	if ((r = sshbuf_get_cstring(m, &response, &resplen)) != 0)
 		fatal_fr(r, "parse");
 	authok = options.kbd_interactive_authentication &&
 	    auth_userresponse(authctxt->as, response, 0);
 	authctxt->as = NULL;
-	debug3_f("<%s> = <%d>", response, authok);
-	free(response);
+	debug3_f("authok = %d", authok);
+	freezero(response, resplen);
 
 	sshbuf_reset(m);
 	if ((r = sshbuf_put_u32(m, authok)) != 0)
@@ -1859,6 +1861,18 @@ mm_answer_term(struct ssh *ssh, int sock, struct sshbuf *req)
 	if (options.use_pam)
 		sshpam_cleanup();
 #endif
+#if defined(KRB5) || defined(GSSAPI)
+	temporarily_use_uid(authctxt->pw);
+#ifdef KRB5
+	if (authctxt->krb5_ctx && options.kerberos_ticket_cleanup)
+		krb5_cleanup_proc(authctxt);
+#endif
+#ifdef GSSAPI
+	if (options.gss_cleanup_creds)
+		ssh_gssapi_cleanup_creds();
+#endif
+	restore_uid();
+#endif /* defined(KRB5) || defined(GSSAPI) */
 
 	/* Don't forward signals to the child's PID once it has been reaped */
 	ssh_signal(SIGHUP, SIG_IGN);
