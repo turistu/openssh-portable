@@ -1,4 +1,4 @@
-/* $OpenBSD: ssh-keygen.c,v 1.521 2026/12/18 12:01:19 djm Exp $ */
+/* $OpenBSD: ssh-keygen.c,v 1.524 2026/12/20 08:07:42 djm Exp $ */
 /*
  * Author: Tatu Ylonen <ylo@cs.hut.fi>
  * Copyright (c) 1994 Tatu Ylonen <ylo@cs.hut.fi>, Espoo, Finland
@@ -1529,11 +1529,21 @@ do_change_passphrase(struct passwd *pw, char * const *opts, size_t nopts)
 		passphrase1 = xstrdup(identity_new_passphrase);
 		passphrase2 = NULL;
 	} else {
+		/*
+		 * An empty passphrase removes the encryption, so don't
+		 * accept a failed or cancelled prompt as an empty one.
+		 */
 		passphrase1 =
 			read_passphrase("Enter new passphrase (empty for no "
-			    "passphrase): ", RP_ALLOW_STDIN);
+			    "passphrase): ", RP_ALLOW_STDIN|RP_ALLOW_EOF);
+		if (passphrase1 == NULL)
+			fatal("Unable to read new passphrase; key not changed");
 		passphrase2 = read_passphrase("Enter same passphrase again: ",
-		    RP_ALLOW_STDIN);
+		    RP_ALLOW_STDIN|RP_ALLOW_EOF);
+		if (passphrase2 == NULL) {
+			freezero(passphrase1, strlen(passphrase1));
+			fatal("Unable to read new passphrase; key not changed");
+		}
 
 		/* Verify that they are the same. */
 		if (strcmp(passphrase1, passphrase2) != 0) {
@@ -2479,6 +2489,8 @@ update_krl_from_file(struct passwd *pw, const char *file, int wild_ca,
 			}
 			cp += 3;
 			cp = cp + strspn(cp, " \t");
+			if (*cp == '\0')
+				fatal("%s:%lu: missing key ID", path, lnum);
 			if (ssh_krl_revoke_cert_by_key_id(krl, ca, cp) != 0)
 				fatal_f("revoke key ID failed");
 		} else if (strncasecmp(cp, "hash:", 5) == 0) {
@@ -3319,8 +3331,17 @@ read_check_passphrase(const char *prompt1, const char *prompt2,
 	char *passphrase1, *passphrase2;
 
 	for (;;) {
-		passphrase1 = read_passphrase(prompt1, RP_ALLOW_STDIN);
-		passphrase2 = read_passphrase(prompt2, RP_ALLOW_STDIN);
+		/* A failed or cancelled prompt is not an empty passphrase */
+		passphrase1 = read_passphrase(prompt1,
+		    RP_ALLOW_STDIN|RP_ALLOW_EOF);
+		if (passphrase1 == NULL)
+			fatal("Unable to read passphrase");
+		passphrase2 = read_passphrase(prompt2,
+		    RP_ALLOW_STDIN|RP_ALLOW_EOF);
+		if (passphrase2 == NULL) {
+			freezero(passphrase1, strlen(passphrase1));
+			fatal("Unable to read passphrase");
+		}
 		if (strcmp(passphrase1, passphrase2) == 0) {
 			freezero(passphrase2, strlen(passphrase2));
 			return passphrase1;
@@ -3382,9 +3403,14 @@ sk_suffix(const char *application, const uint8_t *user, size_t userlen)
 	slen = userlen - i;
 	if (asmprintf(&cp, INT_MAX, NULL, "%.*s", (int)slen, user) == -1)
 		fatal_f("asmprintf failed");
-	/* Don't emit a user-id that contains path or control characters */
+	/*
+	 * Don't emit a user-id that contains path or control characters.
+	 * NB. asmprintf() without a width doesn't escape \r, \n or \t and
+	 * "%s" stops at an embedded NUL, so check for these explicitly.
+	 */
 	if (strchr(cp, '/') != NULL || strstr(cp, "..") != NULL ||
-	    strchr(cp, '\\') != NULL) {
+	    strchr(cp, '\\') != NULL || strpbrk(cp, "\r\n\t") != NULL ||
+	    memchr(user, '\0', slen) != NULL) {
 		free(cp);
 		cp = tohex(user, slen);
 	}
